@@ -697,7 +697,7 @@ async function handler(event) {
   }
 
   const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
+  if (!apiKey && typeof globalThis.__FIAMAN_FALLBACK_ANALYZE__ !== 'function') {
     return errorResponse(
       500,
       'INTERNAL',
@@ -787,7 +787,7 @@ async function handler(event) {
   const prompt = region ? buildRegionPrompt(region) : buildVisionPrompt();
   let report = null;
   let model = GEMINI_MODEL;
-  try {
+  if (apiKey) try {
     const geminiResponse = await fetch(GEMINI_URL, {
       method: 'POST',
       headers: {
