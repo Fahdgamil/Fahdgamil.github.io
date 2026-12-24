@@ -6,6 +6,10 @@
 // Generated 2026-12-22 from cloudflare/src/index.js +
 // netlify/functions/analyzePhoto.js +
 // netlify/functions/shared/ai_token.js, with Node crypto/Buffer
+// (2026-12-23: paid-entitlement verification inlined from
+// cloudflare/src/entitlement.js; DISABLED until the enable flag
+// + FIAMAN_ENTITLEMENT_SECRET are set — see
+// docs/server-entitlement-readiness-2026-12-23.md)
 // swapped for WebCrypto/atob so NO nodejs_compat flag is needed.
 // Regenerate from source instead of editing this file by hand.
 //
@@ -13,6 +17,9 @@
 //   Secret  GEMINI_API_KEY           (Google AI Studio key)
 //   Secret  FIAMAN_AI_TOKEN_SECRET   (any long random string, 32+ chars)
 //   Var     FIAMAN_AI_GLOBAL_DAILY_CAP = 500   (optional)
+//   Paid path (leave UNSET until activation): secret
+//   FIAMAN_ENTITLEMENT_SECRET (32+ chars) + var
+//   FIAMAN_AI_PAID_ENTITLEMENT_ENABLED = true
 //   AI binding (Settings -> Bindings -> Workers AI):
 //           variable name AI (second-engine fallback, free neurons)
 //   KV binding (Settings -> Bindings -> KV namespace):
@@ -312,7 +319,12 @@ function buildVisionPrompt() {
     '"riskScore": <0-100>, ' +
     '"rootCause": "<likely root cause, or empty string>", ' +
     '"correctiveAction": "<fix this instance>", ' +
-    '"preventiveAction": "<stop it happening again>"}], ' +
+    '"preventiveAction": "<stop it happening again>", ' +
+    '"instanceLabel": "<which instance, e.g. worker 2, left background>", ' +
+    '"uncertainty": "<why you are unsure, or empty string>", ' +
+    '"severity": <0-10>, "likelihood": <0-10>, ' +
+    '"exposure": "<low|medium|high>", ' +
+    '"controlsObserved": "<none|partial|present>"}], ' +
     '"summary": "<final report summary in Arabic: total hazards, ' +
     'the most dangerous first, and the immediate action>"}\n' +
     'If no hazard from the list is visible, return ' +
@@ -355,33 +367,41 @@ function buildRegionPrompt(region) {
     '"riskScore": <0-100>, ' +
     '"rootCause": "<likely root cause, or empty string>", ' +
     '"correctiveAction": "<fix this instance>", ' +
-    '"preventiveAction": "<stop it happening again>"]}}\n' +
+    '"preventiveAction": "<stop it happening again>", ' +
+    '"instanceLabel": "<which instance, e.g. worker 2, left background>", ' +
+    '"uncertainty": "<why you are unsure, or empty string>", ' +
+    '"severity": <0-10>, "likelihood": <0-10>, ' +
+    '"exposure": "<low|medium|high>", ' +
+    '"controlsObserved": "<none|partial|present>"]}}\n' +
     'riskScore is your judgement of likelihood (0-10) times severity (0-10), as an integer 0-100.'
   );
 }
 
-/// Reads one coordinate value: the model is asked for 0-1000, but
-/// a 0-1 value is accepted as already normalized. Anything else
-/// yields null so the caller can drop the box/point.
-function normalizedCoord(value) {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
-  if (value < 0) return null;
-  if (value <= 1) return value;
-  if (value <= 1000) return value / 1000;
-  return null;
+/// Normalizes a set of coordinate values that share one scale.
+/// The model is asked for 0-1000, so that is the default scale:
+/// a lone value of 1 is 1/1000 across the photo, NOT the far
+/// edge. Only when EVERY value in the set is <= 1 is the set
+/// read as already-normalized 0-1 fractions. Any invalid value
+/// yields null so the caller can drop the whole box/outline.
+function normalizedCoords(values) {
+  const nums = [];
+  for (const value of values) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+    if (value < 0 || value > 1000) return null;
+    nums.push(value);
+  }
+  const fractionScale = nums.every((v) => v <= 1);
+  return nums.map((v) => (fractionScale ? v : v / 1000));
 }
 
-/// Reads a bounding box from a detection (0-1000 or 0-1
-/// coordinates). Returns null when the box is missing or invalid.
+/// Reads a bounding box from a detection (0-1000, or 0-1 when
+/// all four coordinates are fractions). Returns null when the
+/// box is missing or invalid.
 function parseBox(raw) {
   if (!raw || typeof raw !== 'object') return null;
-  const xMin = normalizedCoord(raw.xMin);
-  const yMin = normalizedCoord(raw.yMin);
-  const xMax = normalizedCoord(raw.xMax);
-  const yMax = normalizedCoord(raw.yMax);
-  if (xMin === null || yMin === null || xMax === null || yMax === null) {
-    return null;
-  }
+  const coords = normalizedCoords([raw.xMin, raw.yMin, raw.xMax, raw.yMax]);
+  if (coords === null) return null;
+  const [xMin, yMin, xMax, yMax] = coords;
   if (!(xMax > xMin && yMax > yMin)) return null;
   return { xMin, yMin, xMax, yMax };
 }
@@ -400,15 +420,22 @@ function parseBox(raw) {
 /// segmenter (model + endpoint + licence) is chosen.
 function parseOutline(raw) {
   if (!Array.isArray(raw)) return [];
-  const points = [];
-  for (const item of raw) {
+  const flat = [];
+  for (const item of raw.slice(0, 32)) {
     if (!item || typeof item !== 'object') continue;
-    const x = normalizedCoord(item.x);
-    const y = normalizedCoord(item.y);
-    if (x === null || y === null) continue;
-    points.push({ x, y });
+    const usable = (v) =>
+      typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1000;
+    if (!usable(item.x) || !usable(item.y)) continue;
+    flat.push(item.x, item.y);
   }
-  return points.length >= 3 ? points.slice(0, 32) : [];
+  // One scale for the whole outline (see normalizedCoords).
+  const coords = normalizedCoords(flat);
+  if (coords === null) return [];
+  const points = [];
+  for (let i = 0; i + 1 < coords.length; i += 2) {
+    points.push({ x: coords[i], y: coords[i + 1] });
+  }
+  return points.length >= 3 ? points : [];
 }
 
 /// Parses the model's raw reply text into a validated detections
@@ -464,12 +491,23 @@ function parseGeminiReportStrict(text) {
     let confidence = Number(item.confidence);
     if (!Number.isFinite(confidence)) confidence = 0;
     confidence = Math.min(1, Math.max(0, confidence));
-    const evidence =
-      typeof item.evidence === 'string' ? item.evidence.trim() : '';
+    // Over-long model text is truncated with an ellipsis, never
+    // discarded whole: a 301-char corrective action still
+    // carries its substance, and '' would silently lose it.
+    // Evidence/actions are also count- and length-capped so a
+    // runaway reply cannot flood the report.
+    const truncated = (value, max) => {
+      const trimmed = typeof value === 'string' ? value.trim() : '';
+      return trimmed.length <= max
+        ? trimmed
+        : trimmed.slice(0, max - 1) + '…';
+    };
+    const evidence = truncated(item.evidence, 500);
     const actions = Array.isArray(item.actions)
       ? item.actions
           .filter((a) => typeof a === 'string' && a.trim() !== '')
-          .map((a) => a.trim())
+          .slice(0, 5)
+          .map((a) => truncated(a, 300))
       : [];
     // A regulation reference is the model's suggestion only;
     // over-long values are dropped rather than shown.
@@ -484,11 +522,31 @@ function parseGeminiReportStrict(text) {
     // capped so an over-long reply cannot flood the report. The
     // corrective action is kept first in `actions` as well, so the
     // app's suggestion helpers prefer it.
-    const capped = (key) => {
-      const value = typeof item[key] === 'string' ? item[key].trim() : '';
-      return value.length <= 300 ? value : '';
-    };
+    const capped = (key) => truncated(item[key], 300);
     const correctiveAction = capped('correctiveAction');
+    // Additive intelligence fields: absent in older replies,
+    // read defensively and clamped/allowlisted when present.
+    const score10 = (key) => {
+      const value = Number(item[key]);
+      return Number.isFinite(value)
+        ? Math.min(10, Math.max(0, Math.round(value)))
+        : 0;
+    };
+    const allowlisted = (key, allowed) => {
+      const value =
+        typeof item[key] === 'string' ? item[key].trim().toLowerCase() : '';
+      return allowed.includes(value) ? value : '';
+    };
+    const severity = score10('severity');
+    const likelihood = score10('likelihood');
+    // riskScore is DEFINED as likelihood x severity in the
+    // prompt; when the model judged both, enforce the product
+    // so the report's severity band cannot contradict its own
+    // severity/likelihood. 0 means "not judged" — keep the
+    // model's riskScore then.
+    if (severity > 0 && likelihood > 0) {
+      riskScore = severity * likelihood;
+    }
     detections.push({
       typeId,
       confidence,
@@ -505,6 +563,16 @@ function parseGeminiReportStrict(text) {
       rootCause: capped('rootCause'),
       correctiveAction,
       preventiveAction: capped('preventiveAction'),
+      instanceLabel: capped('instanceLabel'),
+      uncertainty: capped('uncertainty'),
+      severity,
+      likelihood,
+      exposure: allowlisted('exposure', ['low', 'medium', 'high']),
+      controlsObserved: allowlisted('controlsObserved', [
+        'none',
+        'partial',
+        'present',
+      ]),
     });
   }
   // Non-empty raw list, all entries invalid/unknown: unreadable,
@@ -514,7 +582,10 @@ function parseGeminiReportStrict(text) {
     if (b.riskScore !== a.riskScore) return b.riskScore - a.riskScore;
     return b.confidence - a.confidence;
   });
-  return { detections, summary };
+  // Hard cap after sorting (most severe kept): exhaustive
+  // enumeration is wanted, but a runaway/duplicated model reply
+  // must not flood the review screen or the report register.
+  return { detections: detections.slice(0, 60), summary };
 }
 
 function parseGeminiResponseStrict(text) {
@@ -698,31 +769,76 @@ function boxIou(a, b) {
   const union = (a.xMax-a.xMin)*(a.yMax-a.yMin) + (b.xMax-b.xMin)*(b.yMax-b.yMin) - inter;
   return union > 0 ? inter / union : 0;
 }
+function evidenceSimilarity(a, b) {
+  const norm = (s) => new Set(
+    (s || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\u0600-\u06FF ]/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length > 2),
+  );
+  const wa = norm(a);
+  const wb = norm(b);
+  // Absence of evidence must never merge two findings.
+  if (!wa.size || !wb.size) return 0;
+  let shared = 0;
+  for (const w of wb) if (wa.has(w)) shared += 1;
+  const union = wa.size + wb.size - shared;
+  return union === 0 ? 0 : shared / union;
+}
 function isDuplicateDetection(a, b) {
   if (a.typeId !== b.typeId) return false;
-  if (a.boundingBox && b.boundingBox) return boxIou(a.boundingBox, b.boundingBox) >= 0.3;
-  if (!a.boundingBox && !b.boundingBox) {
-    const norm = (s) => (s||'').toLowerCase().replace(/[^a-z0-9 ]/g,'').split(/\s+/).filter(Boolean);
-    const wa = new Set(norm(a.evidence)), wb = norm(b.evidence);
-    if (!wa.size || !wb.length) return true;
-    const shared = wb.filter(w => wa.has(w)).length;
-    return shared / Math.max(wa.size, wb.length) >= 0.6;
+  if (a.boundingBox && b.boundingBox) {
+    return boxIou(a.boundingBox, b.boundingBox) >= 0.3;
   }
-  return false;
+  // No-box pair, or boxed vs unboxed: same instance only when
+  // the evidence substantially matches.
+  return evidenceSimilarity(a.evidence, b.evidence) >= 0.6;
 }
 function mergeReports(primary, secondary) {
-  const detections = [...primary.detections];
+  // Annotate consensus so the app can show, per finding, whether
+  // the second engine agreed, disagreed, or saw it alone. A
+  // single-engine finding is retained for human review, never
+  // discarded for lacking a second vote.
+  const detections = primary.detections.map(d => ({
+    ...d, consensus: 'primaryOnly', supportingEngines: ['gemini'],
+  }));
   let added = 0;
   for (const det of secondary.detections) {
     const dupIdx = detections.findIndex(d => isDuplicateDetection(d, det));
     if (dupIdx >= 0) {
-      // Keep the stronger copy of a duplicate.
       const cur = detections[dupIdx];
-      if (det.riskScore > cur.riskScore ||
-          (det.riskScore === cur.riskScore && det.confidence > cur.confidence)) {
-        detections[dupIdx] = det;
-      }
-    } else { detections.push(det); added += 1; }
+      const disagrees =
+        Math.abs(cur.confidence - det.confidence) >= 0.35 ||
+        (cur.riskScore > 0 && det.riskScore > 0 &&
+          Math.abs(cur.riskScore - det.riskScore) >= 40) ||
+        (cur.severity > 0 && det.severity > 0 &&
+          Math.abs(cur.severity - det.severity) >= 4);
+      // Keep the stronger copy; agreement boosts confidence
+      // cautiously (max +0.08, cap 0.97), disagreement averages.
+      const base = (det.riskScore > cur.riskScore ||
+          (det.riskScore === cur.riskScore && det.confidence > cur.confidence))
+        ? det : cur;
+      const confidence = disagrees
+        ? (cur.confidence + det.confidence) / 2
+        : Math.min(0.97,
+            Math.max(cur.confidence, det.confidence) +
+            0.08 * Math.min(cur.confidence, det.confidence));
+      detections[dupIdx] = {
+        ...base,
+        confidence,
+        instanceLabel: base.instanceLabel || cur.instanceLabel || det.instanceLabel || '',
+        uncertainty: [cur.uncertainty, det.uncertainty]
+          .filter((v, i, a) => v && a.indexOf(v) === i).join(' '),
+        consensus: disagrees ? 'disagreement' : 'agreed',
+        supportingEngines: ['gemini', 'qwen'],
+      };
+    } else {
+      detections.push({
+        ...det, consensus: 'secondaryOnly', supportingEngines: ['qwen'],
+      });
+      added += 1;
+    }
   }
   detections.sort((a,b) => b.riskScore - a.riskScore || b.confidence - a.confidence);
   const summary = added > 0
@@ -742,6 +858,68 @@ function needsSecondOpinion(report) {
   const utility = types.some(t => ['electrical','chemicalSpill','housekeeping'].includes(t));
   const wetPair = types.includes('chemicalSpill') && types.includes('housekeeping');
   return utility && !wetPair;
+}
+
+/// Validates one analyze request body (JSON shape, image
+/// presence/type/size/magic bytes, prompt size, region) without
+/// any provider call. Exported so the Cloudflare Worker can run
+/// the SAME validation BEFORE claiming the single-use token —
+/// a malformed request must not burn the user's quota. Returns
+/// {error: {statusCode, status, message}} or the parsed fields.
+function validateAnalyzeRequest(rawBody) {
+  const fail = (statusCode, message) => ({
+    error: { statusCode, status: 'INVALID_ARGUMENT', message },
+  });
+  if (typeof rawBody !== 'string' || rawBody.length > MAX_BODY_CHARS) {
+    return fail(413, 'Request too large');
+  }
+  let body;
+  try {
+    body = JSON.parse(rawBody);
+  } catch (e) {
+    return fail(400, 'Invalid JSON body');
+  }
+  if (!body || typeof body !== 'object') {
+    return fail(400, 'Invalid JSON body');
+  }
+  const imageBase64 =
+    typeof body.imageBase64 === 'string' ? body.imageBase64 : '';
+  const mimeType =
+    typeof body.mimeType === 'string' ? body.mimeType : 'image/jpeg';
+  const clientPrompt =
+    typeof body.prompt === 'string' ? body.prompt : '';
+  if (!imageBase64) return fail(400, 'imageBase64 is required');
+  if (!ALLOWED_MIME_TYPES.includes(mimeType)) {
+    return fail(400, 'Unsupported image type');
+  }
+  if (clientPrompt.length > MAX_PROMPT_CHARS) {
+    return fail(413, 'Prompt too long');
+  }
+  // Base64 inflates by 4/3 — check the decoded size, not the string.
+  const decodedBytes = Math.floor((imageBase64.length * 3) / 4);
+  if (decodedBytes > MAX_IMAGE_BYTES) return fail(413, 'Image too large');
+  if (!imageMatchesMimeType(imageBase64, mimeType)) {
+    return fail(400, 'Image data does not match its type');
+  }
+  // Optional user-marked region (fractions 0..1): when present the
+  // model looks ONLY at that region and drafts its hazard.
+  let region = null;
+  if (body.region !== undefined && body.region !== null) {
+    // Client regions are fractions (0..1) only. parseBox also
+    // accepts the model's 0-1000 space, which would silently
+    // shrink a mis-scaled client region to a corner of the photo.
+    const r = body.region;
+    const isFraction = (v) =>
+      typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1;
+    region =
+      r && typeof r === 'object' &&
+        isFraction(r.xMin) && isFraction(r.yMin) &&
+        isFraction(r.xMax) && isFraction(r.yMax)
+        ? parseBox(r)
+        : null;
+    if (region === null) return fail(400, 'Invalid region');
+  }
+  return { body, imageBase64, mimeType, region };
 }
 
 async function handler(event) {
@@ -820,66 +998,16 @@ async function handler(event) {
     ? new TextDecoder().decode(
         Uint8Array.from(atob(event.body || ''), (c) => c.charCodeAt(0)))
     : event.body || '';
-  if (rawBody.length > MAX_BODY_CHARS) {
-    return errorResponse(413, 'INVALID_ARGUMENT', 'Request too large', origin);
-  }
-  let body;
-  try {
-    body = JSON.parse(rawBody);
-  } catch (e) {
-    return errorResponse(400, 'INVALID_ARGUMENT', 'Invalid JSON body', origin);
-  }
-  if (!body || typeof body !== 'object') {
-    return errorResponse(400, 'INVALID_ARGUMENT', 'Invalid JSON body', origin);
-  }
-  const imageBase64 =
-    typeof body.imageBase64 === 'string' ? body.imageBase64 : '';
-  const mimeType =
-    typeof body.mimeType === 'string' ? body.mimeType : 'image/jpeg';
-  const clientPrompt =
-    typeof body.prompt === 'string' ? body.prompt : '';
-  if (!imageBase64) {
-    return errorResponse(400, 'INVALID_ARGUMENT', 'imageBase64 is required', origin);
-  }
-  if (!ALLOWED_MIME_TYPES.includes(mimeType)) {
-    return errorResponse(400, 'INVALID_ARGUMENT', 'Unsupported image type', origin);
-  }
-  if (clientPrompt.length > MAX_PROMPT_CHARS) {
-    return errorResponse(413, 'INVALID_ARGUMENT', 'Prompt too long', origin);
-  }
-  // Base64 inflates by 4/3 — check the decoded size, not the string.
-  const decodedBytes = Math.floor((imageBase64.length * 3) / 4);
-  if (decodedBytes > MAX_IMAGE_BYTES) {
-    return errorResponse(413, 'INVALID_ARGUMENT', 'Image too large', origin);
-  }
-  if (!imageMatchesMimeType(imageBase64, mimeType)) {
+  const validated = validateAnalyzeRequest(rawBody);
+  if (validated.error) {
     return errorResponse(
-      400,
-      'INVALID_ARGUMENT',
-      'Image data does not match its type',
+      validated.error.statusCode,
+      validated.error.status,
+      validated.error.message,
       origin,
     );
   }
-  // Optional user-marked region (fractions 0..1): when present the
-  // model looks ONLY at that region and drafts its hazard.
-  let region = null;
-  if (body.region !== undefined && body.region !== null) {
-    // Client regions are fractions (0..1) only. parseBox also
-    // accepts the model's 0-1000 space, which would silently
-    // shrink a mis-scaled client region to a corner of the photo.
-    const r = body.region;
-    const isFraction = (v) =>
-      typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1;
-    region =
-      r && typeof r === 'object' &&
-        isFraction(r.xMin) && isFraction(r.yMin) &&
-        isFraction(r.xMax) && isFraction(r.yMax)
-        ? parseBox(r)
-        : null;
-    if (region === null) {
-      return errorResponse(400, 'INVALID_ARGUMENT', 'Invalid region', origin);
-    }
-  }
+  const { body, imageBase64, mimeType, region } = validated;
 
   const prompt = region ? buildRegionPrompt(region) : buildVisionPrompt();
   let report = null;
@@ -1017,6 +1145,227 @@ async function handler(event) {
 }
 
 
+// --- Inlined from cloudflare/src/entitlement.js (verify-only;
+// the minter is never bundled) ---
+// FiAman paid AI entitlement tokens — server-side verification
+// (readiness only, 2026-12-23; Plus AI / Team are NOT sold and
+// this path is disabled until every activation step in
+// docs/server-entitlement-readiness-2026-12-23.md is done).
+//
+// Why a separate entitlement token: the app must never be able
+// to grant itself paid analyses. A future purchase-verification
+// endpoint (Play Developer API / company-licence server) checks
+// the real purchase server-side and only then mints one of these
+// short-lived signed tokens (see entitlement_mint.js — the
+// Worker itself never mints, it only verifies). The app presents
+// the entitlement token to /issueAiToken, which verifies the
+// signature here and issues the existing single-use 15-minute
+// smart-camera token against the paid tier's monthly quota.
+//
+// Format mirrors the existing ai_token pattern:
+//   ent1.<base64url(JSON payload)>.<base64url(HMAC-SHA256)>
+// Payload: {sub, scope:'ai-entitlement', tier, productId, jti,
+//           iat, exp} — times are unix seconds.
+//   sub       opaque entitlement subject: a hash of the purchase
+//             token / licence id, minted server-side. Quota is
+//             keyed to sub, never to the install id, so
+//             reinstalling cannot reset a paid allowance and one
+//             purchase cannot fan out across installs unnoticed.
+//   tier      'plus-ai' | 'company-ai' (allowlist below).
+//   productId Play product id for plus-ai; internal licence
+//             label (or absent) for company-ai.
+//   jti       unique id, so a revoked entitlement can be
+//             denylisted in KV (`ent-revoked:<jti>`) by the
+//             future RTDN / licence-revocation handler.
+//
+// Secret: FIAMAN_ENTITLEMENT_SECRET (Worker secret, >=32 chars,
+// DIFFERENT from FIAMAN_AI_TOKEN_SECRET so leaking one does not
+// forge the other). It does not exist yet; without it — or
+// without FIAMAN_AI_PAID_ENTITLEMENT_ENABLED === 'true' — every
+// paid request fails closed and the free 3/month path is
+// untouched.
+//
+// Pure WebCrypto only (no Node imports) so the same code runs in
+// the Worker, in the dashboard bundle, and under `node --test`.
+
+const ENTITLEMENT_SCOPE = 'ai-entitlement';
+const ENTITLEMENT_PREFIX = 'ent1';
+const ENTITLEMENT_SECRET_MIN_LENGTH = 32;
+
+// An entitlement token is a bearer credential, so its lifetime
+// is capped hard even if correctly signed: the minter re-checks
+// the purchase and re-mints per app session (<=24h recommended
+// in the readiness doc); 7 days is the absolute ceiling so a
+// cancelled/refunded subscription cannot ride a stale token.
+const ENTITLEMENT_MAX_TTL_SECONDS = 7 * 24 * 60 * 60;
+
+// Paid tiers and their monthly analysis caps. The caps are a
+// cost backstop, NOT approved pricing: the numbers below are
+// conservative placeholders that Fahd must confirm (and the
+// paywall copy must match — see the readiness doc on the
+// current "unlimited" wording) before the tier is sold. Each
+// cap is overridable by Worker var without a code change.
+const PAID_TIERS = {
+  'plus-ai': {
+    capEnvVar: 'FIAMAN_AI_PLUS_AI_MONTHLY_CAP',
+    defaultMonthlyCap: 100,
+    // Must match PlusBillingService.plusAiMonthlyProductId.
+    productIds: ['fiaman_plus_ai_monthly'],
+    productIdRequired: true,
+  },
+  'company-ai': {
+    capEnvVar: 'FIAMAN_AI_COMPANY_AI_MONTHLY_CAP',
+    defaultMonthlyCap: 500,
+    productIds: [],
+    productIdRequired: false,
+  },
+};
+
+function b64urlEncode(bytes) {
+  let binary = '';
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary)
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+}
+
+function b64urlDecode(text) {
+  const padded = text.replace(/-/g, '+').replace(/_/g, '/');
+  const binary = atob(padded + '='.repeat((4 - (padded.length % 4)) % 4));
+  return Uint8Array.from(binary, (c) => c.charCodeAt(0));
+}
+
+function entitlementSecretOk(secret) {
+  return (
+    typeof secret === 'string' &&
+    secret.length >= ENTITLEMENT_SECRET_MIN_LENGTH
+  );
+}
+
+/// Paid issuance is live only when BOTH the explicit enable flag
+/// and a strong secret are present. Anything else (flag unset,
+/// '1', 'yes', short secret) is disabled — fail closed.
+function paidEntitlementEnabled(env) {
+  return (
+    !!env &&
+    env.FIAMAN_AI_PAID_ENTITLEMENT_ENABLED === 'true' &&
+    entitlementSecretOk(env.FIAMAN_ENTITLEMENT_SECRET)
+  );
+}
+
+/// Monthly cap for a paid tier from env, or null when the tier
+/// is unknown or the configured cap is invalid (issuance then
+/// refuses rather than guessing a number).
+function paidMonthlyCap(env, tier) {
+  const policy = PAID_TIERS[tier];
+  if (!policy) return null;
+  const raw = env ? env[policy.capEnvVar] : undefined;
+  if (raw === undefined || raw === null || raw === '') {
+    return policy.defaultMonthlyCap;
+  }
+  const cap = Number(raw);
+  if (!Number.isInteger(cap) || cap <= 0 || cap > 100000) return null;
+  return cap;
+}
+
+async function hmacKey(secret) {
+  return crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign', 'verify'],
+  );
+}
+
+/// HMAC-SHA256 signature (base64url) over the token body.
+/// Exported for the minter module; the Worker never calls it.
+async function entitlementSignature(body, secret) {
+  const key = await hmacKey(secret);
+  const sig = await crypto.subtle.sign(
+    'HMAC',
+    key,
+    new TextEncoder().encode(body),
+  );
+  return b64urlEncode(new Uint8Array(sig));
+}
+
+function entitlementTokenBody(payload) {
+  return (
+    ENTITLEMENT_PREFIX +
+    '.' +
+    b64urlEncode(new TextEncoder().encode(JSON.stringify(payload)))
+  );
+}
+
+/// Returns the verified claims, or null for ANY failure (shape,
+/// signature, scope, tier, product, lifetime). Callers answer
+/// one generic 401 and never say which check failed.
+async function verifyEntitlementToken(token, secret, nowSeconds) {
+  if (!entitlementSecretOk(secret)) return null;
+  if (!token || typeof token !== 'string' || token.length > 2048) {
+    return null;
+  }
+  const parts = token.split('.');
+  if (parts.length !== 3 || parts[0] !== ENTITLEMENT_PREFIX) return null;
+  const body = parts[0] + '.' + parts[1];
+  let given;
+  try {
+    given = b64urlDecode(parts[2]);
+  } catch {
+    return null;
+  }
+  if (given.length !== 32) return null; // SHA-256 output size
+  const key = await hmacKey(secret);
+  const ok = await crypto.subtle.verify(
+    'HMAC',
+    key,
+    given,
+    new TextEncoder().encode(body),
+  );
+  if (!ok) return null;
+  let payload;
+  try {
+    payload = JSON.parse(new TextDecoder().decode(b64urlDecode(parts[1])));
+  } catch {
+    return null;
+  }
+  if (!payload || typeof payload !== 'object') return null;
+  if (payload.scope !== ENTITLEMENT_SCOPE) return null;
+  const policy = PAID_TIERS[payload.tier];
+  if (!policy) return null;
+  if (
+    typeof payload.sub !== 'string' ||
+    !/^[A-Za-z0-9_-]{16,128}$/.test(payload.sub)
+  ) {
+    return null;
+  }
+  if (
+    typeof payload.jti !== 'string' ||
+    !/^[A-Za-z0-9_-]{8,80}$/.test(payload.jti)
+  ) {
+    return null;
+  }
+  if (policy.productIdRequired && !payload.productId) return null;
+  if (
+    payload.productId !== undefined &&
+    policy.productIds.length > 0 &&
+    !policy.productIds.includes(payload.productId)
+  ) {
+    return null;
+  }
+  const now = nowSeconds || Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(payload.iat) || !Number.isFinite(payload.exp)) {
+    return null;
+  }
+  if (payload.exp <= now) return null; // expired
+  if (payload.iat > now + 300) return null; // minted in the future
+  if (payload.exp - payload.iat > ENTITLEMENT_MAX_TTL_SECONDS) return null;
+  if (payload.exp - payload.iat <= 0) return null;
+  return payload;
+}
+
 // FiAman smart-camera proxy on Cloudflare Workers (free-plan
 // alternative to Netlify, prepared 2026-12-22).
 //
@@ -1030,14 +1379,16 @@ async function handler(event) {
 // + global daily cap. Without KV or secrets every route fails
 // closed. The Gemini key never reaches the app.
 //
-// Scope honesty: Plus AI / company-AI entitlement is not sold or
-// server-verifiable yet, so issuance currently covers only the
-// approved 3 free analyses/month per install id. Paid-tier
-// issuance must verify Play/licence entitlement server-side
-// before plusAiProductLive is ever flipped.
+// Scope honesty: Plus AI / Team are NOT sold. Paid issuance is
+// readiness only and stays disabled (403) until the enable flag
+// + entitlement secret exist and a purchase-verification
+// endpoint mints entitlement tokens. Free 3/month unchanged.
 const analyzeHandler = handler;
 
 const FREE_PER_MONTH = 3;
+// Max rewarded-ads bonus analyses honoured on top of the free
+// allowance (see issueToken). Bounds the client-claimed bonus.
+const MAX_BONUS_ANALYSES = 6;
 const TOKEN_TTL_SECONDS = 15 * 60;
 const DEFAULT_GLOBAL_DAILY_CAP = 500;
 const ALLOWED_ORIGINS = ['https://fahdgamil.github.io'];
@@ -1090,17 +1441,86 @@ async function issueToken(request, env, origin) {
   if (!/^[A-Za-z0-9_-]{16,80}$/.test(installId)) {
     return error(400, 'INVALID_ARGUMENT', 'installId is required', origin);
   }
-  const subject = await sha256Hex(installId);
-  const quotaKey = `free:${monthKey()}:${subject}`;
-  const used = Number((await env.AI_QUOTA.get(quotaKey)) || 0);
-  if (!Number.isFinite(used) || used >= FREE_PER_MONTH) {
-    return error(429, 'RESOURCE_EXHAUSTED', 'Free analyses used up this month', origin);
+  // Rewarded-ads bonus still unspent, client-claimed: honoured
+  // only up to MAX_BONUS_ANALYSES over the free allowance, with
+  // the global daily cap bounding total cost (ad-funded, small
+  // ceiling; never an owner/paid bypass). See src/index.js.
+  let bonusRemainingClaim = 0;
+  if (body?.bonusAnalyses !== undefined) {
+    if (
+      typeof body.bonusAnalyses !== 'number' ||
+      !Number.isFinite(body.bonusAnalyses) ||
+      body.bonusAnalyses < 0
+    ) {
+      return error(400, 'INVALID_ARGUMENT', 'Invalid bonusAnalyses', origin);
+    }
+    bonusRemainingClaim = Math.floor(body.bonusAnalyses);
   }
-  const cap = Number(env.FIAMAN_AI_GLOBAL_DAILY_CAP) || DEFAULT_GLOBAL_DAILY_CAP;
+  let tier = 'free';
+  let subject = await sha256Hex(installId);
+  let monthlyLimit = FREE_PER_MONTH;
+  let quotaKey = `free:${monthKey()}:${subject}`;
+  if (body?.entitlementToken !== undefined) {
+    if (typeof body.entitlementToken !== 'string' || !body.entitlementToken) {
+      return error(400, 'INVALID_ARGUMENT', 'Invalid entitlement token', origin);
+    }
+    if (!paidEntitlementEnabled(env)) {
+      return error(403, 'PERMISSION_DENIED', 'Paid analysis is not available yet', origin);
+    }
+    const claims = await verifyEntitlementToken(
+      body.entitlementToken,
+      env.FIAMAN_ENTITLEMENT_SECRET,
+    );
+    if (!claims) {
+      return error(401, 'UNAUTHENTICATED', 'A valid entitlement is required', origin);
+    }
+    if (await env.AI_QUOTA.get(`ent-revoked:${claims.jti}`)) {
+      return error(401, 'UNAUTHENTICATED', 'A valid entitlement is required', origin);
+    }
+    const paidCap = paidMonthlyCap(env, claims.tier);
+    if (paidCap === null) {
+      return error(500, 'INTERNAL', 'Analysis service is not configured', origin);
+    }
+    tier = claims.tier;
+    subject = claims.sub;
+    monthlyLimit = paidCap;
+    quotaKey = `paid:${tier}:${monthKey()}:${subject}`;
+  }
+  const used = Number((await env.AI_QUOTA.get(quotaKey)) || 0);
+  if (tier === 'free' && Number.isFinite(used)) {
+    // Claim = bonus still unspent; spent bonus is the part of
+    // `used` beyond the free 3. Total capped, so the limit does
+    // not shrink as the bonus is used up.
+    const bonusTotal = Math.min(
+      MAX_BONUS_ANALYSES,
+      Math.max(0, used - FREE_PER_MONTH) + bonusRemainingClaim,
+    );
+    monthlyLimit = FREE_PER_MONTH + bonusTotal;
+  }
+  if (!Number.isFinite(used) || used >= monthlyLimit) {
+    return error(
+      429,
+      tier === 'free' ? 'FREE_QUOTA_EXHAUSTED' : 'MONTHLY_QUOTA_EXHAUSTED',
+      tier === 'free'
+        ? 'Free analyses used up this month'
+        : 'Monthly analysis allowance used up',
+      origin,
+    );
+  }
+  // Global daily cap covers ALL tiers (hard Gemini-cost ceiling).
+  // Configured cap 0 = NO issuance (fail closed), never the
+  // default; only unset/empty gets the default, invalid -> 0.
+  const rawCap = env.FIAMAN_AI_GLOBAL_DAILY_CAP;
+  const cap =
+    rawCap === undefined || rawCap === null || rawCap === ''
+      ? DEFAULT_GLOBAL_DAILY_CAP
+      : Number.isFinite(Number(rawCap)) && Number(rawCap) >= 0
+        ? Math.floor(Number(rawCap))
+        : 0;
   const globalKey = `global:${dayKey()}`;
   const globalUsed = Number((await env.AI_QUOTA.get(globalKey)) || 0);
   if (!Number.isFinite(globalUsed) || globalUsed >= cap) {
-    return error(429, 'RESOURCE_EXHAUSTED', 'Daily analysis capacity reached', origin);
+    return error(429, 'DAILY_CAPACITY_REACHED', 'Daily analysis capacity reached', origin);
   }
   // Reserve before issuing: a token is single-use (claimed in
   // /analyzePhoto), so reserving here cannot mint extra analyses.
@@ -1113,10 +1533,76 @@ async function issueToken(request, env, origin) {
     expirationTtl: 2 * 24 * 60 * 60,
   });
   const token = await signAiToken(
-    { sub: subject, tier: 'free', ttlSeconds: TOKEN_TTL_SECONDS },
+    { sub: subject, tier, ttlSeconds: TOKEN_TTL_SECONDS },
     env.FIAMAN_AI_TOKEN_SECRET,
   );
-  return json(200, { result: { token, expiresIn: TOKEN_TTL_SECONDS } }, origin);
+  // Remember which counters this token reserved so a failed
+  // analysis can refund them (best-effort; see refundReservation).
+  try {
+    await env.AI_QUOTA.put(
+      `res:${await sha256Hex(token)}`,
+      JSON.stringify({ quotaKey, globalKey }),
+      { expirationTtl: TOKEN_TTL_SECONDS + 300 },
+    );
+  } catch (e) { /* refund falls back to claim reconstruction */ }
+  return json(
+    200,
+    {
+      result: {
+        token,
+        expiresIn: TOKEN_TTL_SECONDS,
+        tier,
+        remainingThisMonth: monthlyLimit - used - 1,
+      },
+    },
+    origin,
+  );
+}
+
+/// Best-effort refund of the counters a token reserved at
+/// issuance, when the analysis did not succeed (provider 502,
+/// rate limit, handler error): the user must not lose a free
+/// analysis to a failed attempt. The token itself stays
+/// single-use (its used: claim is kept), so a retry needs a
+/// fresh token and re-reserves — refunding cannot mint extra
+/// analyses. KV is eventually consistent and the decrement is
+/// read-modify-write, hence best-effort.
+async function refundReservation(env, bearer, claims) {
+  try {
+    const hash = await sha256Hex(bearer);
+    let quotaKey = null;
+    let globalKey = null;
+    const raw = await env.AI_QUOTA.get(`res:${hash}`);
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        quotaKey = parsed.quotaKey || null;
+        globalKey = parsed.globalKey || null;
+      } catch (e) { /* reconstruct below */ }
+    }
+    if (!quotaKey || !globalKey) {
+      const tier = claims.tier || 'free';
+      quotaKey =
+        tier === 'free'
+          ? `free:${monthKey()}:${claims.sub}`
+          : `paid:${tier}:${monthKey()}:${claims.sub}`;
+      globalKey = `global:${dayKey()}`;
+    }
+    for (const [key, ttl] of [
+      [quotaKey, 40 * 24 * 60 * 60],
+      [globalKey, 2 * 24 * 60 * 60],
+    ]) {
+      const current = Number((await env.AI_QUOTA.get(key)) || 0);
+      if (Number.isFinite(current) && current > 0) {
+        await env.AI_QUOTA.put(key, String(current - 1), {
+          expirationTtl: ttl,
+        });
+      }
+    }
+    if (typeof env.AI_QUOTA.delete === 'function') {
+      await env.AI_QUOTA.delete(`res:${hash}`);
+    }
+  } catch (e) { /* best-effort only */ }
 }
 
 async function analyze(request, env, origin) {
@@ -1127,6 +1613,23 @@ async function analyze(request, env, origin) {
   const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
   if (!bearer) {
     return error(401, 'UNAUTHENTICATED', 'A valid smart-camera access token is required', origin);
+  }
+  // Verify the signature BEFORE any KV write (no unauthenticated
+  // used: entries), then validate body/image BEFORE claiming
+  // the token (a malformed request must not burn quota).
+  const claims = await verifyAiToken(bearer, env.FIAMAN_AI_TOKEN_SECRET);
+  if (!claims) {
+    return error(401, 'UNAUTHENTICATED', 'A valid smart-camera access token is required', origin);
+  }
+  const bodyText = await request.text();
+  const validated = validateAnalyzeRequest(bodyText);
+  if (validated.error) {
+    return error(
+      validated.error.statusCode,
+      'INVALID_ARGUMENT',
+      validated.error.message,
+      origin,
+    );
   }
   // Single-use claim: one issued token = one analysis attempt
   // that reaches the provider gate. Claimed before the handler
@@ -1158,7 +1661,14 @@ async function analyze(request, env, origin) {
               role: 'user',
               content: [
                 { type: 'image_url', image_url: { url: `data:${mimeType};base64,${imageBase64}` } },
-                { type: 'text', text: prompt + '\nReturn the JSON object only. No thinking, no markdown.' },
+                { type: 'text', text: prompt +
+                  // Exhaustive-scan reminder for the second engine:
+                  // it is called precisely when the primary may
+                  // have missed instances, so separate-instance
+                  // enumeration is restated last, where it is
+                  // least likely to be skimmed past.
+                  '\nSECOND-OPINION REMINDER: scan every quadrant, the centre, foreground, background and edges. Enumerate every person and object; check PPE per person, energy sources, guarding, access/egress, housekeeping, leaks/corrosion/labels, lifting, vehicles, fire, electrical, height, confined-space openings and visible environmental cues. Return one separate detection per instance (each worker, object and defect) with its own tight box and instanceLabel — never collapse same-type instances into one finding. Evidence must state only what is visibly there; lower confidence and fill uncertainty when unsure. Include severity, likelihood, exposure and controlsObserved per detection when you can judge them.' +
+                  '\nReturn the JSON object only. No thinking, no markdown.' },
               ],
             },
           ],
@@ -1199,12 +1709,21 @@ async function analyze(request, env, origin) {
   request.headers.forEach((value, key) => { headers[key] = value; });
   headers['x-forwarded-for'] =
     request.headers.get('cf-connecting-ip') || headers['x-forwarded-for'] || '';
-  const result = await analyzeHandler({
-    httpMethod: request.method,
-    headers,
-    body: await request.text(),
-    isBase64Encoded: false,
-  });
+  let result;
+  try {
+    result = await analyzeHandler({
+      httpMethod: request.method,
+      headers,
+      body: bodyText,
+      isBase64Encoded: false,
+    });
+  } catch (e) {
+    await refundReservation(env, bearer, claims);
+    return error(502, 'UNAVAILABLE', 'AI service returned an unreadable answer — try again later', origin);
+  }
+  if (result.statusCode !== 200) {
+    await refundReservation(env, bearer, claims);
+  }
   return new Response(result.body, {
     status: result.statusCode,
     headers: result.headers,
